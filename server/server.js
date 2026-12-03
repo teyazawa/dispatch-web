@@ -6,6 +6,7 @@ const cors = require("cors");
 const nodemailer = require("nodemailer");
 const fs = require("fs");
 const path = require("path");
+const { createClient } = require("@supabase/supabase-js");
 
 const app = express();
 
@@ -32,6 +33,23 @@ const CONTAINER_API_TOKEN = process.env.KINTONE_CONTAINER_API_TOKEN;
 
 // Kintone write switch（安全装置）
 const ALLOW_KINTONE_WRITE = process.env.ALLOW_KINTONE_WRITE === "true";
+
+// Supabase (= 新 手塚運輸海コンシステム・om_* テーブル)
+// 2026-12-02 dual-source 化: /api/containers を kintone + Supabase の 2 ソース マージ で 返す
+const SUPABASE_URL = process.env.SUPABASE_URL || "";
+const SUPABASE_KEY =
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_ANON_KEY ||
+  "";
+const supabase =
+  SUPABASE_URL && SUPABASE_KEY
+    ? createClient(SUPABASE_URL, SUPABASE_KEY, {
+        auth: { persistSession: false },
+      })
+    : null;
+if (!supabase) {
+  console.warn("[Supabase] SUPABASE_URL / KEY 未設定 → dual-source 無効 (= kintone のみ)");
+}
 
 // GAS(手塚)- yard-map など読み取り専用の参照用
 const GAS_TEZUKA_URL =
@@ -200,6 +218,128 @@ function chunk(array, size) {
   const out = [];
   for (let i = 0; i < array.length; i += size) out.push(array.slice(i, i + size));
   return out;
+}
+
+/** =========================
+ *  Supabase (= 新 手塚運輸海コンシステム om_*)
+ *  dual-source /api/containers の 第 2 ソース
+ *  ========================= */
+
+/**
+ * om_order_containers を 配車ボード 形式 に マッピング
+ * 既存 kintone row と 同 shape で 返し、UI 側 無改修 で 併存 表示 できる よう に する
+ */
+function mapSupabaseContainerToBoardFormat(row) {
+  const o      = row.order        || {};
+  const cons   = o.consignee      || {};
+  const pickup = o.pickup_yard    || {};
+  const retn   = o.return_yard    || {};
+  const ship   = o.ship           || {};
+  const legs   = row.legs         || [];
+
+  // 配送日 → "MM/DD"
+  let date = "";
+  if (row.delivery_date) {
+    const [, mm, dd] = String(row.delivery_date).split("-");
+    if (mm && dd) date = `${mm}/${dd}`;
+  }
+
+  // サイズ 正規化 (= "20" / "40")
+  const sizeRaw = row.size || "";
+  const size = sizeRaw.includes("40") ? "40" : "20";
+
+  // step = legs 1~4 で 最も 進行 し た もの (DONE が 何 番目 まで 来て いる か)
+  // 全 NEW → 0 / leg 1 DONE → 1 / leg 4 DONE → 4
+  let step = 0;
+  for (let i = 4; i >= 1; i--) {
+    const leg = legs.find((l) => l.leg_num === i);
+    if (leg && leg.state === "DONE") { step = i; break; }
+  }
+
+  // worker 4 名 (= 日報 PDF の 完了者 表示 用)
+  const leg4 = legs.find((l) => l.leg_num === 4);
+  const worker4 = leg4 && leg4.worker ? (leg4.worker.worker_name || "") : "";
+
+  const pickupYard = pickup.yard_name || "";
+  const pickupYardGroup = resolvePickupYardGroup(pickupYard);
+  const dropoffYard = retn.yard_name || "";
+
+  const destinationRaw = cons.name || "";
+  const destination = stripCompanyTokens(destinationRaw);
+  const destadd = [
+    cons.postal_code ? "〒" + cons.postal_code : "",
+    cons.address1,
+    cons.address2,
+  ].filter(Boolean).join(" ");
+
+  return {
+    id: `sb_${row.id}`,                     // = kintone id (= 数字 文字列) と 区別 する ため prefix
+    source: "supabase",                     // = debug / UI 側 色分け 用 (= 任意)
+    size,
+    sizeRaw,
+    date,
+    eta: (o.arrival_time || "").toString(),
+    pickupYard,
+    pickupYardGroup,
+    dropoffYard,
+    destination,
+    destadd,
+    desttel: cons.phone || "",
+    no: row.container_number || "",
+    ship: ship.name || "",
+    booking: o.bl_bk_number || "",
+    kindCode: row.container_type || "",
+    handoverNo: row.handover_no || "",      // = migration 0021 で 追加・NULL → 空文字
+    receiptFiles: [],                       // = 添付 ファイル は 後続 phase (= Storage 導入 判断)
+    dispatchFiles: [],
+    step,
+    worker4,
+  };
+}
+
+/**
+ * om_order_containers を 配車ボード 候補 として fetch
+ * 絞込:
+ *   - state = 'NEW' (= 未着手 のみ)
+ *   - is_dispatch_ready = TRUE (= container_number が フル の もの だけ)
+ *   - consignee が X線検査 / 税関検査 で ない (= kintone の shouldSkipDestination 相当)
+ */
+async function fetchSupabaseContainers() {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from("om_order_containers")
+      .select(`
+        id, container_number, size, container_type, delivery_date, state, handover_no,
+        order:order_id(
+          id, ref_no, order_number, arrival_time, arrival_time_type,
+          bl_bk_number, trade_type,
+          customer:customer_id(name),
+          consignee:consignee_id(name, address1, address2, postal_code, phone),
+          ship:ship_id(name),
+          pickup_yard:cy_pickup_id(yard_name),
+          return_yard:cy_return_id(yard_name)
+        ),
+        legs:om_container_legs(leg_num, state, worker:worker_id(worker_name))
+      `)
+      .eq("state", "NEW")
+      .eq("is_dispatch_ready", true);
+
+    if (error) {
+      console.error("[Supabase] /api/containers fetch error:", error.message);
+      return [];
+    }
+
+    return (data || [])
+      .filter((row) => {
+        const name = row.order && row.order.consignee ? (row.order.consignee.name || "") : "";
+        return !shouldSkipDestination(name);
+      })
+      .map(mapSupabaseContainerToBoardFormat);
+  } catch (err) {
+    console.error("[Supabase] /api/containers exception:", err.message);
+    return [];
+  }
 }
 
 /** =========================
@@ -575,7 +715,14 @@ app.get("/api/containers", async (req, res) => {
     const sheetToReturn = includeAll
       ? sheetContainerMemory
       : sheetContainerMemory.filter((c) => !c.acked);
-    return res.json({ containers: [...overriddenKintone, ...sheetToReturn] });
+
+    // Supabase (= 新 手塚運輸海コンシステム) から 併せて 取得 (= dual-source)
+    // 2026-12-02 導入: env が 無い / fetch 失敗 の 時 は 空 配列 で kintone のみ の 挙動 を 保持
+    const supabaseContainers = await fetchSupabaseContainers();
+
+    return res.json({
+      containers: [...overriddenKintone, ...supabaseContainers, ...sheetToReturn],
+    });
   } catch (err) {
     console.error("===== /api/containers エラー =====");
     console.error("msg:", err.message);
@@ -602,10 +749,37 @@ app.post("/api/containers/mark-board-done", async (req, res) => {
       console.log(`[sheet] acked ${sheetIds.length} containers (kept in memory for step routing)`);
     }
 
-    // kintone更新対象（sheet_ 以外）
-    const cleaned = allIds.filter((v) => !v.startsWith("sheet_"));
+    // Supabase (= 新 手塚運輸海コンシステム) 対象: prefix "sb_" で 識別
+    // state を 'NEW' → 'DISPATCHED' に 遷移 (= 配車ボード から ドライバー に 送信 済 の 意味)
+    const sbIds = allIds
+      .filter((v) => v.startsWith("sb_"))
+      .map((v) => v.slice(3));
+    let supabaseUpdated = 0;
+    if (sbIds.length) {
+      if (!supabase) {
+        return res.status(500).json({ error: "Supabase client not configured" });
+      }
+      const { data, error } = await supabase
+        .from("om_order_containers")
+        .update({ state: "DISPATCHED" })
+        .in("id", sbIds)
+        .eq("state", "NEW")
+        .select("id");
+      if (error) {
+        console.error("[Supabase] mark-board-done error:", error.message);
+        return res.status(500).json({
+          error: "Supabase 更新に失敗しました",
+          detail: error.message,
+        });
+      }
+      supabaseUpdated = (data || []).length;
+      console.log(`[supabase] mark-board-done updated = ${supabaseUpdated} / requested = ${sbIds.length}`);
+    }
+
+    // kintone更新対象（sheet_ / sb_ 以外）
+    const cleaned = allIds.filter((v) => !v.startsWith("sheet_") && !v.startsWith("sb_"));
     if (!cleaned.length) {
-      return res.json({ ok: true, updated: 0 });
+      return res.json({ ok: true, updated: supabaseUpdated });
     }
 
     if (!assertContainerEnv(res)) return;
@@ -631,7 +805,7 @@ app.post("/api/containers/mark-board-done", async (req, res) => {
     }
 
     console.log("[containers] mark-board-done updated =", updated);
-    return res.json({ ok: true, updated });
+    return res.json({ ok: true, updated: updated + supabaseUpdated });
   } catch (err) {
     console.error("===== mark-board-done エラー =====");
     console.error("status:", err.response?.status);
