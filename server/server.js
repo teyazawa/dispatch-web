@@ -301,8 +301,9 @@ function mapSupabaseContainerToBoardFormat(row) {
  * om_order_containers を 配車ボード 候補 として fetch
  * 絞込:
  *   - state = 'NEW' (= 未着手 のみ)
- *   - is_dispatch_ready = TRUE (= container_number が フル の もの だけ)
  *   - consignee が X線検査 / 税関検査 で ない (= kintone の shouldSkipDestination 相当)
+ * container_number は 空 / 部分 / 11桁 いずれ でも 可 (= 輸出 オーダー は 空 で 保存 し
+ * ドライバー が ⑤ 照合 で 書込 の 運用 を 許容。kintone / GAS sheet 連携 と 同挙動)
  */
 async function fetchSupabaseContainers() {
   if (!supabase) return [];
@@ -322,8 +323,7 @@ async function fetchSupabaseContainers() {
         ),
         legs:om_container_legs(leg_num, state, worker:worker_id(worker_name))
       `)
-      .eq("state", "NEW")
-      .eq("is_dispatch_ready", true);
+      .eq("state", "NEW");
 
     if (error) {
       console.error("[Supabase] /api/containers fetch error:", error.message);
